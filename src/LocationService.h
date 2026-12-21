@@ -12,22 +12,25 @@
 #include "secrets.h"
 
 #define UNWIRED_URL "https://us1.unwiredlabs.com/v2/process"
-#define LOC_FIRST_WAIT_MS (2UL * 60UL * 1000UL)   // tunggu GPS dulu
-#define LOC_RETRY_MS      (5UL * 60UL * 1000UL)   // bila gagal
-#define LOC_REFRESH_MS    (30UL * 60UL * 1000UL)  // bila berhasil
-#define LOC_MAX_ACCURACY_M 20000                  // tebakan lebih kasar dibuang
+#define LOC_FIRST_WAIT_MS (2UL * 60UL * 1000UL) // tunggu GPS dulu
+#define LOC_RETRY_MS (5UL * 60UL * 1000UL)      // bila gagal
+#define LOC_REFRESH_MS (30UL * 60UL * 1000UL)   // bila berhasil
+#define LOC_MAX_ACCURACY_M 20000                // tebakan lebih kasar dibuang
 #define LOC_MAX_AP 10
 
 // Urutan sumber posisi: GPS -> WiFi (Unwired Labs) -> posisi tersimpan -> tidak ada.
-class LocationService {
+class LocationService
+{
 public:
-  explicit LocationService(GpsService* gps) : gps_(gps) {}
+  explicit LocationService(GpsService *gps) : gps_(gps) {}
 
-  void begin() {
+  void begin()
+  {
     Preferences p;
     p.begin("location", true);
     valid_ = p.isKey("lat") && p.isKey("lng");
-    if (valid_) {
+    if (valid_)
+    {
       lat_ = p.getDouble("lat");
       lng_ = p.getDouble("lng");
     }
@@ -36,22 +39,39 @@ public:
   }
 
   // busy = alarm sedang bunyi, jangan mulai permintaan internet
-  void update(bool busy) {
+  void update(bool busy)
+  {
     uint32_t now = millis();
 
-    if (gps_->hasFix()) {
+    if (now - logMs_ >= 15000)
+    { // status tiap 15 detik
+      logMs_ = now;
+      Serial.printf("[LOCATION] status: uptime=%lus gps=%d wifi=%d alarm=%d scan=%d tersimpan=%d\n",
+                    (unsigned long)(now / 1000), gps_->hasFix(), WiFi.isConnected(), busy, scanning_, valid_);
+    }
+
+    if (gps_->hasFix())
+    {
       set(gps_->getLatitude(), gps_->getLongitude());
       // simpan saat fix pertama, lalu tiap 5 menit (hemat tulis flash)
-      if (!gpsSaved_ || now - savedMs_ >= LOC_RETRY_MS) { save(); gpsSaved_ = true; }
+      if (!gpsSaved_ || now - savedMs_ >= LOC_RETRY_MS)
+      {
+        save();
+        gpsSaved_ = true;
+      }
       lastGpsMs_ = now;
       hadGps_ = true;
       return;
     }
 
-    if (scanning_) {
+    return; // matikan lokasi WiFi
+    if (scanning_)
+    {
       int n = WiFi.scanComplete();
-      if (n == WIFI_SCAN_RUNNING || busy) return;
+      if (n == WIFI_SCAN_RUNNING || busy)
+        return;
       scanning_ = false;
+      Serial.printf("[LOCATION] WiFi terdeteksi: %d (minimal 2)\n", n);
       bool ok = n >= 2 && query(n);
       WiFi.scanDelete();
       waitMs_ = ok ? LOC_REFRESH_MS : LOC_RETRY_MS;
@@ -60,13 +80,22 @@ public:
       return;
     }
 
-    if (busy || !WiFi.isConnected()) return;
-    if (now - (hadGps_ ? lastGpsMs_ : startMs_) < LOC_FIRST_WAIT_MS) return;
-    if (tried_ && now - tryMs_ < waitMs_) return;
+    if (busy || !WiFi.isConnected())
+      return;
+    if (now - (hadGps_ ? lastGpsMs_ : startMs_) < LOC_FIRST_WAIT_MS)
+      return;
+    if (tried_ && now - tryMs_ < waitMs_)
+      return;
 
     // scan async supaya layar dan alarm tidak berhenti
     scanning_ = WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING;
-    if (!scanning_) { tried_ = true; tryMs_ = now; waitMs_ = LOC_RETRY_MS; }
+    Serial.println(scanning_ ? "[LOCATION] mulai scan WiFi" : "[LOCATION] scan WiFi gagal dimulai");
+    if (!scanning_)
+    {
+      tried_ = true;
+      tryMs_ = now;
+      waitMs_ = LOC_RETRY_MS;
+    }
   }
 
   bool hasLocation() const { return valid_; }
@@ -74,9 +103,15 @@ public:
   double getLongitude() const { return lng_; }
 
 private:
-  void set(double lat, double lng) { lat_ = lat; lng_ = lng; valid_ = true; }
+  void set(double lat, double lng)
+  {
+    lat_ = lat;
+    lng_ = lng;
+    valid_ = true;
+  }
 
-  void save() {
+  void save()
+  {
     Preferences p;
     p.begin("location", false);
     p.putDouble("lat", lat_);
@@ -85,13 +120,15 @@ private:
     savedMs_ = millis();
   }
 
-  bool query(int n) {
+  bool query(int n)
+  {
     StaticJsonDocument<1536> req;
     req["token"] = UNWIRED_TOKEN;
     JsonObject fb = req.createNestedObject("fallbacks");
-    fb["ipf"] = 0;  // jangan tebak dari IP (bisa salah kota)
+    fb["ipf"] = 0; // jangan tebak dari IP (bisa salah kota)
     JsonArray wifi = req.createNestedArray("wifi");
-    for (int i = 0; i < n && i < LOC_MAX_AP; i++) {
+    for (int i = 0; i < n && i < LOC_MAX_AP; i++)
+    {
       JsonObject ap = wifi.createNestedObject();
       ap["bssid"] = WiFi.BSSIDstr(i);
       ap["channel"] = WiFi.channel(i);
@@ -113,13 +150,17 @@ private:
 
     StaticJsonDocument<768> res;
     if (code != 200 || deserializeJson(res, payload) ||
-        strcmp(res["status"] | "", "ok") != 0) {
+        strcmp(res["status"] | "", "ok") != 0)
+    {
       Serial.printf("[LOCATION] Gagal: HTTP %d %s\n", code, payload.c_str());
       return false;
     }
     int accuracy = res["accuracy"] | 1000000;
     if (!res.containsKey("lat") || !res.containsKey("lon") || accuracy > LOC_MAX_ACCURACY_M)
+    {
+      Serial.printf("[LOCATION] Ditolak, terlalu kasar: %s\n", payload.c_str());
       return false;
+    }
 
     set(res["lat"].as<double>(), res["lon"].as<double>());
     save();
@@ -127,10 +168,10 @@ private:
     return true;
   }
 
-  GpsService* gps_;
+  GpsService *gps_;
   double lat_ = 0, lng_ = 0;
   bool valid_ = false, scanning_ = false, tried_ = false, hadGps_ = false, gpsSaved_ = false;
-  uint32_t startMs_ = 0, tryMs_ = 0, waitMs_ = 0, lastGpsMs_ = 0, savedMs_ = 0;
+  uint32_t logMs_ = 0, startMs_ = 0, tryMs_ = 0, waitMs_ = 0, lastGpsMs_ = 0, savedMs_ = 0;
 };
 
 #endif
