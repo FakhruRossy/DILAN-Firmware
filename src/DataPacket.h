@@ -65,6 +65,7 @@ struct NodePropData
   float batteryPercentage;
   double latitudeGps;
   double longitudeGps;
+  bool hasLocation = false; // false = jangan kirim latitude/longitude
   int32_t medSyncAgeS; // seconds since the last successful medicine sync, -1 = not synced since boot
 
   NodePropData(float batteryPercentage, double latitudeGps, double longitudeGps)

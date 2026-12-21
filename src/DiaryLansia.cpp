@@ -7,6 +7,7 @@
 #include "DataPacket.h"
 #include "WifiService.h"
 #include "GpsService.h"
+#include "LocationService.h"
 #include "TimeService.h"
 #include "SupabaseService.h"
 #include "MedService.h"
@@ -107,6 +108,7 @@ Adafruit_ST7789 st7789Driver = Adafruit_ST7789(LCD_CS_PIN, LCD_DC_PIN, LCD_RST_P
 
 WifiService wifiService(DEVICE_HOSTNAME, DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASS);
 GpsService gpsService(GPS_UART_PORT, GPS_UART_RX_PIN, GPS_UART_TX_PIN, GPS_UART_BAUDRATE);
+LocationService locationService(&gpsService);
 TimeService timeService(I2C_INSTANCE, &gpsService, NTP_SERVER_ADDR, GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC);
 BatteryService batteryService(BATTERY_ADC_PIN, MINIMUM_BATTERY_VOLTAGE_MV, MAXIMUM_BATTERY_VOLTAGE_MV);
 SupabaseService supabaseService(SUPABASE_URL, SUPABASE_API_KEY, ESP_CLIENT_ID);
@@ -526,8 +528,9 @@ void onWifiConnected()
       pushNodeIntervalCounter = 0;
 
       propData.batteryPercentage = batteryService.getBatteryPercentage();
-      propData.latitudeGps = gpsService.getLatitude();
-      propData.longitudeGps = gpsService.getLongitude();
+      propData.hasLocation = locationService.hasLocation();
+      propData.latitudeGps = locationService.getLatitude();
+      propData.longitudeGps = locationService.getLongitude();
       propData.medSyncAgeS = medEverSynced ? (int32_t)((millis() - lastMedSyncOkMs) / 1000UL) : -1;
 
       supabaseService.patchNodeProp(propData);
@@ -639,6 +642,7 @@ void setup()
 
   gpsService.setInterval(10);
   gpsService.begin();
+  locationService.begin();
 
   timeService.setDefaultDate(2025, 8, 17, 7, 15, 45);
   timeService.setInterval(100);
@@ -668,6 +672,7 @@ void loop()
 {
   wifiService.update();
   gpsService.update();
+  locationService.update(alarmBuzzerActive || wearBuzzerActive || medService.hasDueMedicines());
   // Never correct the clock while a medicine alarm is active (the correction waits).
   timeService.setHoldCorrection(alarmBuzzerActive || medService.hasDueMedicines());
   timeService.update();

@@ -136,8 +136,11 @@ public:
     docBuffer_.clear();
 
     docBuffer_["battery"] = data.batteryPercentage;
-    docBuffer_["latitude"] = data.latitudeGps;
-    docBuffer_["longitude"] = data.longitudeGps;
+    if (data.hasLocation)
+    {
+      docBuffer_["latitude"] = data.latitudeGps;
+      docBuffer_["longitude"] = data.longitudeGps;
+    }
     docBuffer_["esp_owner"] = espClientId_;
     // Seconds since the last successful medicine sync (null = not synced since boot).
     // The UI derives per-medicine "not synced yet" from this single number.
