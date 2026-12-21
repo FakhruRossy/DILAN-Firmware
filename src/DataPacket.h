@@ -30,8 +30,15 @@
 #define EEPROM_MED_START_ADDR 0    // Starting address of medicine data in the EEPROM
 #define ALARM_MED_WINDOW_MINUTES 2 // Medicine alarm time window to activate
 
-#define MED_REQ_TIMEOUT 10000 // Maximum waiting time for fetching medicine_status table
-#define MED_MAX_RETRY 3       // Maximum retry count for fetching medicine_status table
+#define MED_REQ_TIMEOUT 10000 // Maximum waiting time for fetching medicine data
+#define MED_MAX_RETRY 2       // Maximum attempts for fetching medicine data (periodic sync repeats every ~minute anyway)
+
+// Size of the JSON buffer (heap, allocated only during a medicine sync).
+// 8 medicines x 4 schedules needs roughly 6 KB, 12 KB leaves a safe margin.
+#define MED_JSON_BUFFER_SIZE 12288
+
+// Alarm times from Supabase (timetz) are converted to this local offset (WIB = UTC+7 = 420 minutes)
+#define ALARM_LOCAL_UTC_OFFSET_MIN 420
 
 #define MAX_CLIENT_NAME_LENGTH 33 // 32 char + null terminator
 
@@ -70,7 +77,7 @@ struct NodePropData
 // #define MAX_DISP_MED_UNIT_LENGTH     5
 
 #define MAX_MED_SCHEDULE 4     // Maximum 4 dose for each medicine
-#define MAX_MEDICINES 4        // Maximum 4 medicine
+#define MAX_MEDICINES 8        // Maximum 8 medicine (EEPROM use: 4 + 8 x 320 = 2564 bytes, needs a 4 KB chip)
 #define MAX_PENDING_UPDATES 16 // Maximum cache size for pending update on taken medicine status
 
 // Struct to store data from medicine_status table
@@ -114,4 +121,4 @@ struct PendingUpdate
   bool taken;
 };
 
-#endif
+#endif

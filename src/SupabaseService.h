@@ -141,118 +141,122 @@ public:
     return sendGetRequest(urlBuffer_, doc);
   }
 
+  // One request returns every medicine of this device together with its schedules:
+  //   medicine_prop?select=...,medicine_status(...)
+  // (medicine_status.medicine_id -> medicine_prop.id is a foreign key, so PostgREST can embed it)
+  // Ordering is explicit so the order stays stable between syncs.
+  bool fetchMedicinesWithStatus(JsonDocument &doc)
+  {
+    int len = snprintf(urlBuffer_, sizeof(urlBuffer_),
+                       "%s/medicine_prop?esp_owner=eq.%s"
+                       "&select=id,name,qty,category,dosage_qty,updated_at,medicine_status(id,alarm_time,is_taken,updated_at)"
+                       "&order=created_at.asc,id.asc"
+                       "&medicine_status.order=alarm_time.asc,id.asc",
+                       supabaseUrl_, espClientId_);
+    if (len < 0 || (size_t)len >= sizeof(urlBuffer_))
+    {
+      Serial.println(F("[SUPABASE SERVICE] Medicine URL too long."));
+      return false;
+    }
+    return sendGetRequest(urlBuffer_, doc);
+  }
+
+  // Fills `medicines` (normally a staging buffer, NOT the live list) and `medicineCount`.
+  // Returns true only when the whole response was received and parsed.
+  // On false, `medicines` / `medicineCount` must be ignored by the caller.
   bool fetchAllMedicineData(MedicineData *medicines, size_t &medicineCount, uint32_t &latestUpdatedAt)
   {
-    DynamicJsonDocument propDoc(2048);
-    DynamicJsonDocument statusDoc(2048);
-
-    propDoc.clear();
-    if (!fetchMedicineProp(propDoc))
+    DynamicJsonDocument doc(MED_JSON_BUFFER_SIZE);
+    if (doc.capacity() == 0)
+    {
+      Serial.println(F("[SUPABASE SERVICE] Not enough heap for medicine JSON buffer."));
       return false;
-    if (!propDoc.is<JsonArray>())
+    }
+
+    startTime_ = millis();
+    size_t attempt = 0;
+    while (true)
+    {
+      doc.clear();
+      if (fetchMedicinesWithStatus(doc))
+        break;
+
+      attempt++;
+      if (attempt >= MED_MAX_RETRY || (millis() - startTime_ > MED_REQ_TIMEOUT))
+        return false;
+      delay(1000);
+    }
+
+    if (!doc.is<JsonArray>())
       return false;
 
-    JsonArray propArray = propDoc.as<JsonArray>();
-    medicineCount = 0;
+    JsonArray propArray = doc.as<JsonArray>();
+    size_t count = 0;
 
     for (JsonObject prop : propArray)
     {
-      if (medicineCount >= MAX_MEDICINES)
+      if (count >= MAX_MEDICINES)
+      {
+        Serial.printf("[SUPABASE SERVICE] More than %d medicines on server, extra ones ignored.\n", MAX_MEDICINES);
         break;
+      }
 
-      MedicineData &med = medicines[medicineCount];
+      MedicineData &med = medicines[count];
+      memset(&med, 0, sizeof(MedicineData));
+
       strncpy(med.medicinePropId, prop["id"] | "", MAX_PROP_ID_LENGTH - 1);
-      med.medicinePropId[MAX_PROP_ID_LENGTH - 1] = '\0';
       strncpy(med.name, prop["name"] | "", MAX_MED_NAME_LENGTH - 1);
-      med.name[MAX_MED_NAME_LENGTH - 1] = '\0';
       med.dosage = prop["qty"] | 0.0f;
       strncpy(med.unit, prop["category"] | "", MAX_MED_UNIT_LENGTH - 1);
-      med.unit[MAX_MED_UNIT_LENGTH - 1] = '\0';
 
       int dosageQtyFromDB = prop["dosage_qty"] | 0;
 
-      const char *updatedAt = prop["updated_at"] | "";
-      uint32_t updatedAtEpoch = parseIso8601ToEpoch(updatedAt);
+      uint32_t updatedAtEpoch = parseIso8601ToEpoch(prop["updated_at"] | "");
       if (updatedAtEpoch > latestUpdatedAt)
         latestUpdatedAt = updatedAtEpoch;
 
-      statusDoc.clear();
-      startTime_ = millis();
-      size_t retryCount = 0;
-
-      while (!fetchMedicineStatus(statusDoc, med.medicinePropId))
+      size_t scheduleIndex = 0;
+      JsonArray statusArray = prop["medicine_status"].as<JsonArray>();
+      for (JsonObject status : statusArray)
       {
-        retryCount++;
-        if ((millis() - startTime_ > MED_REQ_TIMEOUT) || (retryCount >= MED_MAX_RETRY))
+        if (scheduleIndex >= MAX_MED_SCHEDULE)
         {
-          return false;
+          Serial.printf("[SUPABASE SERVICE] More than %d schedules for %s, extra ones ignored.\n", MAX_MED_SCHEDULE, med.name);
+          break;
         }
-        delay(1000);
+
+        MedicineSchedule &sched = med.schedule[scheduleIndex];
+
+        uint8_t hour = 0, minute = 0;
+        if (!parseAlarmTime(status["alarm_time"] | "", hour, minute))
+        {
+          Serial.printf("[SUPABASE SERVICE] Invalid alarm_time for %s, schedule skipped.\n", med.name);
+          continue;
+        }
+
+        strncpy(sched.medicineStatusId, status["id"] | "", MAX_STATUS_ID_LENGTH - 1);
+        sched.hour = hour;
+        sched.minute = minute;
+        sched.day = 0;
+        sched.taken = status["is_taken"] | false;
+
+        uint32_t statusUpdatedAt = parseIso8601ToEpoch(status["updated_at"] | "");
+        if (statusUpdatedAt > latestUpdatedAt)
+          latestUpdatedAt = statusUpdatedAt;
+
+        scheduleIndex++;
       }
 
-      if (statusDoc.is<JsonArray>())
+      med.frequency = scheduleIndex;
+      if (med.frequency != dosageQtyFromDB)
       {
-        JsonArray statusArray = statusDoc.as<JsonArray>();
-        size_t scheduleIndex = 0;
-
-        for (JsonObject status : statusArray)
-        {
-          if (scheduleIndex >= MAX_MED_SCHEDULE)
-            break;
-
-          strncpy(med.schedule[scheduleIndex].medicineStatusId, status["id"] | "", MAX_STATUS_ID_LENGTH - 1);
-          med.schedule[scheduleIndex].medicineStatusId[MAX_STATUS_ID_LENGTH - 1] = '\0';
-
-          const char *alarmTimeStr = status["alarm_time"] | "";
-          if (strlen(alarmTimeStr) >= 8)
-          {
-            int hour, minute, second, tzHour = 0;
-            char sign = '+';
-            sscanf(alarmTimeStr, "%d:%d:%d%c%d", &hour, &minute, &second, &sign, &tzHour);
-            int totalMinutes = hour * 60 + minute;
-            if (sign == '+')
-              totalMinutes -= tzHour * 60;
-            else
-              totalMinutes += tzHour * 60;
-            totalMinutes += 7 * 60;
-            totalMinutes = (totalMinutes + 24 * 60) % (24 * 60);
-            med.schedule[scheduleIndex].hour = totalMinutes / 60;
-            med.schedule[scheduleIndex].minute = totalMinutes % 60;
-          }
-          else
-          {
-            med.schedule[scheduleIndex].hour = 0;
-            med.schedule[scheduleIndex].minute = 0;
-          }
-
-          med.schedule[scheduleIndex].day = 0;
-          med.schedule[scheduleIndex].taken = status["is_taken"] | false;
-
-          const char *updatedAt = status["updated_at"] | "";
-          uint32_t updatedAtEpoch = parseIso8601ToEpoch(updatedAt);
-          if (updatedAtEpoch > latestUpdatedAt)
-            latestUpdatedAt = updatedAtEpoch;
-
-          scheduleIndex++;
-        }
-
-        med.frequency = scheduleIndex;
-        if (med.frequency != dosageQtyFromDB)
-        {
-          Serial.printf("[SUPABASE SERVICE] Mismatch for %s: frequency=%d, dosage_qty=%d\n", med.name, med.frequency, dosageQtyFromDB);
-        }
-      }
-      else
-      {
-        med.frequency = 0;
-        if (0 != (prop["dosage_qty"] | 0))
-        {
-          return false;
-        }
+        Serial.printf("[SUPABASE SERVICE] Mismatch for %s: frequency=%d, dosage_qty=%d\n", med.name, med.frequency, dosageQtyFromDB);
       }
 
-      medicineCount++;
+      count++;
     }
+
+    medicineCount = count;
     return true;
   }
 
@@ -436,6 +440,47 @@ private:
     return success;
   }
 
+  // Converts a Postgres `timetz` text ("14:00:00+07", "07:00:00+00", "07:00:00.5-03", ...)
+  // into local clock time (offset ALARM_LOCAL_UTC_OFFSET_MIN). Text without an offset is
+  // taken as already local. Returns false when the text cannot be understood.
+  static bool parseAlarmTime(const char *text, uint8_t &hourOut, uint8_t &minuteOut)
+  {
+    int hour = 0, minute = 0, second = 0, consumed = 0;
+    if (sscanf(text, "%d:%d:%d%n", &hour, &minute, &second, &consumed) < 3)
+      return false;
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59)
+      return false;
+
+    const char *p = text + consumed;
+    if (*p == '.')
+    {
+      p++;
+      while (*p >= '0' && *p <= '9')
+        p++;
+    }
+
+    int offsetMinutes = ALARM_LOCAL_UTC_OFFSET_MIN; // no offset in text -> already local time
+    if (*p == '+' || *p == '-')
+    {
+      int sign = (*p == '-') ? -1 : 1;
+      p++;
+      int offHour = 0, offMin = 0;
+      if (sscanf(p, "%2d:%2d", &offHour, &offMin) < 1)
+        return false;
+      offsetMinutes = sign * (offHour * 60 + offMin);
+    }
+    else if (*p == 'Z')
+    {
+      offsetMinutes = 0;
+    }
+
+    int total = hour * 60 + minute - offsetMinutes + ALARM_LOCAL_UTC_OFFSET_MIN;
+    total = ((total % 1440) + 1440) % 1440;
+    hourOut = total / 60;
+    minuteOut = total % 60;
+    return true;
+  }
+
   uint32_t parseIso8601ToEpoch(const char *iso8601)
   {
     if (strlen(iso8601) < 19)
@@ -479,4 +524,4 @@ private:
   }
 };
 
-#endif
+#endif

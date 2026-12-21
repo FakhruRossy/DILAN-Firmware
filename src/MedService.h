@@ -33,9 +33,14 @@ public:
     if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Loading data from eeprom..."));
 
     eeprom_->eeprom_read(EEPROM_MED_START_ADDR, (byte*)&medicineCount_, sizeof(medicineCount_));
-    if (medicineCount_ > MAX_MEDICINES) medicineCount_ = 0;
     eeprom_->eeprom_read(EEPROM_MED_START_ADDR + sizeof(medicineCount_), (byte*)medicines_, sizeof(MedicineData) * MAX_MEDICINES);
     //eeprom_->eeprom_read(EEPROM_MED_START_ADDR + sizeof(medicineCount_) + (sizeof(MedicineData) * MAX_MEDICINES), (byte*)&supabaseUpdatedAt_, sizeof(supabaseUpdatedAt_));
+
+    if (!isLoadedDataValid()) {
+      if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Eeprom data invalid, starting empty (will be filled by sync)."));
+      medicineCount_ = 0;
+      memset(medicines_, 0, sizeof(MedicineData) * MAX_MEDICINES);
+    }
     return true;
   }
 
@@ -48,25 +53,64 @@ public:
     return true;
   }
 
+  // Atomic sync: data is downloaded into a staging buffer first. The live list
+  // (medicines_) is replaced only when the whole download succeeded, so a failed or
+  // partial sync can never erase alarms.
   bool syncFromSupabase() {
     if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Sync data from supabase..."));
 
+    size_t newCount = 0;
     lastestUpdateAt_ = 0;
-    if (!supabase_->fetchAllMedicineData(medicines_, medicineCount_, lastestUpdateAt_)) {
-      if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Failed to sync medicine data from supabase."));
+    memset(stagingMedicines_, 0, sizeof(stagingMedicines_));
+
+    if (!supabase_->fetchAllMedicineData(stagingMedicines_, newCount, lastestUpdateAt_)) {
+      if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Failed to sync medicine data from supabase, keeping current data."));
 
       return false;
     }
-    if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Data synced successfully!"));
 
-    // if(lastestUpdateAt_ > supabaseUpdatedAt_) {
-    //   if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Data saved on eeprom!"));
+    // A valid but empty answer while we hold data is only accepted when it repeats
+    // on two consecutive syncs (protects against a one-off odd answer from the server).
+    if (newCount == 0 && medicineCount_ > 0) {
+      if (++emptyAnswerStreak_ < 2) {
+        if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Server returned no medicine, waiting for a second confirmation."));
+        return false;
+      }
+    }
+    if (newCount > 0) emptyAnswerStreak_ = 0;
 
-    //   supabaseUpdatedAt_ = lastestUpdateAt_;
-    //   saveToEeprom();
-    // }
+    // Keep "taken" marks that were pressed on the device but not yet pushed to the server,
+    // otherwise the stale server value would switch the alarm on again.
+    for (size_t i = 0; i < newCount; i++) {
+      for (size_t j = 0; j < stagingMedicines_[i].frequency; j++) {
+        MedicineSchedule &sched = stagingMedicines_[i].schedule[j];
+        for (size_t k = 0; k < pendingCount_; k++) {
+          if (strncmp(pendingUpdates_[k].medicineStatusId, sched.medicineStatusId, MAX_STATUS_ID_LENGTH) == 0) {
+            sched.taken = pendingUpdates_[k].taken;
+            break;
+          }
+        }
+      }
+    }
 
-    saveToEeprom();
+    bool changed = (newCount != medicineCount_) ||
+                   (memcmp(stagingMedicines_, medicines_, sizeof(MedicineData) * MAX_MEDICINES) != 0);
+
+    if (changed) {
+      memcpy(medicines_, stagingMedicines_, sizeof(MedicineData) * MAX_MEDICINES);
+      medicineCount_ = newCount;
+
+      // Indexes in the due list refer to the old list, rebuild them from the new one.
+      dueCount_ = 0;
+      updateDueMedicines();
+
+      saveToEeprom();
+    }
+
+    if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) {
+      Serial.printf("[MED_SERVICE] Data synced successfully! medicines=%u changed=%s free heap=%u\n",
+                    (unsigned)medicineCount_, changed ? "yes" : "no", (unsigned)ESP.getFreeHeap());
+    }
     return true;
   }
 
@@ -135,6 +179,21 @@ protected:
   }
 
 private:
+  bool isLoadedDataValid() const {
+    if (medicineCount_ > MAX_MEDICINES) return false;
+
+    for (size_t i = 0; i < medicineCount_; i++) {
+      const MedicineData &med = medicines_[i];
+      if (med.frequency > MAX_MED_SCHEDULE) return false;
+      for (size_t j = 0; j < med.frequency; j++) {
+        if (med.schedule[j].hour > 23 || med.schedule[j].minute > 59) return false;
+      }
+      if (memchr(med.name, '\0', MAX_MED_NAME_LENGTH) == nullptr) return false;
+      if (memchr(med.unit, '\0', MAX_MED_UNIT_LENGTH) == nullptr) return false;
+    }
+    return true;
+  }
+
   void updateDueMedicines() {
     if(ENABLE_SERIAL_MONITOR_DEBUG_ALL) Serial.println(F("[MED_SERVICE] Updating due medicine list..."));
 
@@ -219,9 +278,12 @@ private:
   DueMedicineIndex* dueMedicines_ = nullptr;
   size_t& dueCount_;
 
+  MedicineData stagingMedicines_[MAX_MEDICINES]; // static (not stack) buffer used by atomic sync
+  uint8_t emptyAnswerStreak_ = 0;
+
   uint32_t startTime_ = 0;
   PendingUpdate pendingUpdates_[MAX_PENDING_UPDATES];
   size_t pendingCount_;
 };
 
-#endif // MEDSERVICE_H
+#endif // MEDSERVICE_H
