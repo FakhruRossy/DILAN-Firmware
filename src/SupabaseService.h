@@ -74,10 +74,19 @@ public:
 
     strncpy(data.name, obj["name"] | "", MAX_CLIENT_NAME_LENGTH - 1);
     data.name[MAX_CLIENT_NAME_LENGTH - 1] = '\0';
-    strncpy(data.ssid, obj["ssid"] | "", WIFI_SSID_MAX_LENGTH - 1);
-    data.ssid[WIFI_SSID_MAX_LENGTH - 1] = '\0';
-    strncpy(data.pass, obj["password"] | "", WIFI_PASS_MAX_LENGTH - 1);
-    data.pass[WIFI_PASS_MAX_LENGTH - 1] = '\0';
+
+    // WiFi credentials: an empty ssid/password from the server (unset column) must NOT
+    // overwrite what the caller already holds, otherwise the saved WiFi gets wiped.
+    // The caller checks data.ssid / data.pass for empty after this call.
+    const char *newSsid = obj["ssid"] | "";
+    const char *newPass = obj["password"] | "";
+    if (newSsid[0] != '\0' && newPass[0] != '\0')
+    {
+      strncpy(data.ssid, newSsid, WIFI_SSID_MAX_LENGTH - 1);
+      data.ssid[WIFI_SSID_MAX_LENGTH - 1] = '\0';
+      strncpy(data.pass, newPass, WIFI_PASS_MAX_LENGTH - 1);
+      data.pass[WIFI_PASS_MAX_LENGTH - 1] = '\0';
+    }
 
     const char *updatedAt = obj["updated_at"] | "";
     data.lastUpdate = parseIso8601ToEpoch(updatedAt);
@@ -130,6 +139,12 @@ public:
     docBuffer_["latitude"] = data.latitudeGps;
     docBuffer_["longitude"] = data.longitudeGps;
     docBuffer_["esp_owner"] = espClientId_;
+    // Seconds since the last successful medicine sync (null = not synced since boot).
+    // The UI derives per-medicine "not synced yet" from this single number.
+    if (data.medSyncAgeS >= 0)
+      docBuffer_["med_sync_age_s"] = data.medSyncAgeS;
+    else
+      docBuffer_["med_sync_age_s"] = static_cast<const char *>(nullptr);
 
     return patchNodeProp(docBuffer_);
   }

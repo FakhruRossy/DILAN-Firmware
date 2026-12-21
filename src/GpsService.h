@@ -12,13 +12,25 @@ public:
   GpsService(HardwareSerial* serialPort, int rxPin, int txPin, uint32_t baudRate)
     : serial_(serialPort), rx_(rxPin), tx_(txPin), baud_(baudRate) {}
 
+  // True while position, date and time were all refreshed recently (GPS_FIX_MAX_AGE_MS).
+  // Based on age, not on TinyGPS "isUpdated()": that flag is cleared the moment a value is read,
+  // so the old check was already false by the time TimeService asked (GPS time never worked).
+  // Date/time alone are not enough: a module without a fix can output a made-up time.
   bool hasFix() const {
-    return gps_.location.isValid() && gps_.date.isValid() && gps_.time.isValid() && gps_.location.isUpdated() && gps_.date.isUpdated() && gps_.time.isUpdated();
+    return gps_.location.isValid() && gps_.date.isValid() && gps_.time.isValid() &&
+           gps_.location.age() < GPS_FIX_MAX_AGE_MS &&
+           gps_.date.age() < GPS_FIX_MAX_AGE_MS &&
+           gps_.time.age() < GPS_FIX_MAX_AGE_MS;
   }
 
   bool datetimeFix() const {
-    return gps_.date.isValid() && gps_.time.isValid() && gps_.date.isUpdated() && gps_.time.isValid();
+    return gps_.date.isValid() && gps_.time.isValid() &&
+           gps_.date.age() < GPS_FIX_MAX_AGE_MS && gps_.time.age() < GPS_FIX_MAX_AGE_MS;
   }
+
+  // Milliseconds since the GPS time (getTime*/getDate*) was received. Add it to the
+  // reported time to get "now".
+  uint32_t getTimeAgeMs() const { return gps_.time.age(); }
 
   double getLatitude() const    { return latitude_;   }
   double getLongitude() const   { return longitude_;  }

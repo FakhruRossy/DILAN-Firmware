@@ -96,6 +96,10 @@ size_t dueCount = 0;
 uint32_t lastPrint = 0;
 bool firstLoopPassed = false;
 
+// Time of the last successful medicine sync (millis). Reported to the server as an "age".
+uint32_t lastMedSyncOkMs = 0;
+bool medEverSynced = false;
+
 /* ============== [ Class Constructor Calls ] ============== */
 Preferences preferences;
 uEEPROMLib eeprom(0x57);
@@ -447,6 +451,18 @@ void wifiCredentialUpdate()
 
 /* ================ [ WiFi Callback Function ] ============= */
 
+// All medicine syncs go through here so the age of the last successful one is known.
+static bool syncMedicines()
+{
+  bool ok = medService.syncFromSupabase();
+  if (ok)
+  {
+    lastMedSyncOkMs = millis();
+    medEverSynced = true;
+  }
+  return ok;
+}
+
 // Logs network details after repeated connection failures and, if they continue,
 // reconnects WiFi (fresh DHCP/DNS). At most once every NETWORK_RECOVER_MIN_INTERVAL_MS.
 static void checkNetworkHealth()
@@ -492,7 +508,7 @@ void onWifiConnected()
     {
       initialMedSyncTried = true;
       lastInitialMedSyncTry = millis();
-      if (medService.syncFromSupabase())
+      if (syncMedicines())
         initialMedSyncDone = true;
     }
 
@@ -512,6 +528,7 @@ void onWifiConnected()
       propData.batteryPercentage = batteryService.getBatteryPercentage();
       propData.latitudeGps = gpsService.getLatitude();
       propData.longitudeGps = gpsService.getLongitude();
+      propData.medSyncAgeS = medEverSynced ? (int32_t)((millis() - lastMedSyncOkMs) / 1000UL) : -1;
 
       supabaseService.patchNodeProp(propData);
     }
@@ -521,31 +538,36 @@ void onWifiConnected()
     {
       syncClientIntervalCounter = 0;
 
-      supabaseService.fetchEspClient(clientData);
-
-      bool credentialUpdated = false;
-      if (strcmp(userSsid, clientData.ssid) != 0)
+      // Only use the server's WiFi credentials when the request worked AND both values are
+      // filled in. Before, a failed request (clientData still empty) or an empty column
+      // overwrote the saved WiFi with "" and the device fell back to the default WiFi.
+      bool clientOk = supabaseService.fetchEspClient(clientData);
+      if (clientOk && clientData.ssid[0] != '\0' && clientData.pass[0] != '\0')
       {
-        strncpy(userSsid, clientData.ssid, WIFI_SSID_MAX_LENGTH - 1);
-        userSsid[WIFI_SSID_MAX_LENGTH - 1] = '\0';
-        credentialUpdated = true;
-      }
-      if (strcmp(userPassword, clientData.pass) != 0)
-      {
-        strncpy(userPassword, clientData.pass, WIFI_PASS_MAX_LENGTH - 1);
-        userPassword[WIFI_PASS_MAX_LENGTH - 1] = '\0';
-        credentialUpdated = true;
-      }
+        bool credentialUpdated = false;
+        if (strcmp(userSsid, clientData.ssid) != 0)
+        {
+          strncpy(userSsid, clientData.ssid, WIFI_SSID_MAX_LENGTH - 1);
+          userSsid[WIFI_SSID_MAX_LENGTH - 1] = '\0';
+          credentialUpdated = true;
+        }
+        if (strcmp(userPassword, clientData.pass) != 0)
+        {
+          strncpy(userPassword, clientData.pass, WIFI_PASS_MAX_LENGTH - 1);
+          userPassword[WIFI_PASS_MAX_LENGTH - 1] = '\0';
+          credentialUpdated = true;
+        }
 
-      if (credentialUpdated)
-        wifiCredentialUpdate();
+        if (credentialUpdated)
+          wifiCredentialUpdate();
+      }
     }
 
     static uint8_t syncMedicineIntervalCounter = 0;
     if (syncMedicineIntervalCounter++ >= MIN_INTERVAL_SYNC_MEDICINE_UPDATE)
     {
       syncMedicineIntervalCounter = 0;
-      medService.syncFromSupabase();
+      syncMedicines();
     }
 
     checkNetworkHealth();
@@ -646,6 +668,8 @@ void loop()
 {
   wifiService.update();
   gpsService.update();
+  // Never correct the clock while a medicine alarm is active (the correction waits).
+  timeService.setHoldCorrection(alarmBuzzerActive || medService.hasDueMedicines());
   timeService.update();
   batteryService.update();
   medService.update();

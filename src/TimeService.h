@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <time.h>
 #include <RTClib.h>
+#include <esp_sntp.h>
 
 #include "TaskService.h"
 #include "DataPacket.h"
@@ -47,7 +48,9 @@ public:
                             defaultTm_.tm_min,
                             defaultTm_.tm_sec);
 
-    maxDate_ = DateTime(defaultTm_.tm_year + 2 + 1900,
+    // Newest date accepted from NTP/GPS. It used to be default + 2 years (= 2027-08-17), after which
+    // every NTP/GPS time was rejected and the RTC was reset to the default date on boot.
+    maxDate_ = DateTime(defaultTm_.tm_year + TIME_MAX_YEARS_AHEAD + 1900,
                         defaultTm_.tm_mon + 1,
                         defaultTm_.tm_mday,
                         defaultTm_.tm_hour,
@@ -66,107 +69,116 @@ public:
   uint8_t getTimeMin() const  { return timeMin_; }
   uint8_t getTimeHour() const { return timeHour_; }
 
+  // While true the RTC is never corrected (used while a medicine alarm is active, so the
+  // clock cannot jump under the alarm). The correction is simply done afterwards.
+  void setHoldCorrection(bool hold) { holdCorrection_ = hold; }
+  bool isSynced() const { return syncedTime_; }
+
 protected:
   void onStart() override {
     rtc_.begin(wireInstance_);
-
     updateCacheFromRtc();
-    if(WiFi.status() == WL_CONNECTED) {
-      configTime(gmtOffsetSec_, daylightOffsetSec_, ntpServer_);
-      // struct tm tempNtp;
-      if (getLocalTime(&tempNtp_)) {
-        ntpNow_ = DateTime(tempNtp_.tm_year + 1900,
-                           tempNtp_.tm_mon + 1,
-                           tempNtp_.tm_mday,
-                           tempNtp_.tm_hour,
-                           tempNtp_.tm_min,
-                           tempNtp_.tm_sec);
 
-        if (ntpNow_ > defaultDate_ && ntpNow_ < maxDate_) {               
-          syncedTime_ = setCurrentDate(ntpNow_);
-          updateCacheFromRtc();
-        }
-      }
-    }
+    // Internet time first (waits at most 5 s for the first SNTP answer, same as before).
+    if (WiFi.status() == WL_CONNECTED) {
+      startSntp();
+      uint32_t waitStart = millis();
+      while (!sntpSeen_ && millis() - waitStart < 5000) delay(50);
 
-    // Try GPS if NTP fails
-    // DateTime gpsNow;
-    updateCacheFromRtc();
-    if (!syncedTime_ && getGpsTimeWithOffset(gpsNow_)) {
-      if (gpsNow_ > defaultDate_ && gpsNow_ < maxDate_) {
-        syncedTime_ = setCurrentDate(gpsNow_);
+      if (getNtpTime(ntpNow_) && inValidRange(ntpNow_)) {
+        syncedTime_ = setCurrentDate(ntpNow_);
         updateCacheFromRtc();
       }
     }
 
-    // Fallback to default if both fail and RTC time is too old
-    updateCacheFromRtc();
+    // GPS if there is no internet time
+    if (!syncedTime_ && getGpsTimeWithOffset(gpsNow_) && inValidRange(gpsNow_)) {
+      syncedTime_ = setCurrentDate(gpsNow_);
+      updateCacheFromRtc();
+    }
+
+    // Fallback to default if both fail and RTC time is out of range.
+    // (Alarms keep running on whatever the RTC shows, also when it is not valid.)
     if (!syncedTime_) {
-      // DateTime rtcNow_ = rtc_.now();
       rtcNow_ = rtc_.now();
       if (rtcNow_ < defaultDate_ || rtcNow_ > maxDate_) {
         rtc_.adjust(defaultDate_);
         updateCacheFromRtc();
       }
     }
+
+    if (syncedTime_) lastSyncMs_ = millis();
   }
 
+  // Runs every tick: refreshes the cached time. A (re)sync against NTP/GPS is attempted
+  //  - until the first success after boot, and
+  //  - every TIME_RESYNC_INTERVAL_MS (6 h) after that,
+  // retrying every TIME_SYNC_RETRY_MS while no reference is available.
+  // The RTC is only written when it differs more than TIME_MAX_OFFSET_SEC (5 s).
   void onUpdate() override {
     updateCacheFromRtc();
-    if(syncedTime_) return;
 
-    // Try NTP first
-    updateCacheFromRtc();
-    if(WiFi.status() == WL_CONNECTED) {
-      configTime(gmtOffsetSec_, daylightOffsetSec_, ntpServer_);
-      // struct tm tempNtp;
-      if (getLocalTime(&tempNtp_)) {
-        // DateTime rtcNow_ = rtc_.now();
-        rtcNow_ = rtc_.now();
-        ntpNow_ = DateTime(tempNtp_.tm_year + 1900,
-                           tempNtp_.tm_mon + 1,
-                           tempNtp_.tm_mday,
-                           tempNtp_.tm_hour,
-                           tempNtp_.tm_min,
-                           tempNtp_.tm_sec);
+    if (holdCorrection_) return;
 
-        if(ntpNow_ < defaultDate_ || ntpNow_ > maxDate_) return;
+    uint32_t now = millis();
+    if (syncedTime_ && now - lastSyncMs_ < TIME_RESYNC_INTERVAL_MS) return;
+    if (attempted_ && now - lastAttemptMs_ < TIME_SYNC_RETRY_MS) return;
+    attempted_ = true;
+    lastAttemptMs_ = now;
 
-        int32_t offset = ntpNow_.unixtime() - rtcNow_.unixtime();
-        if (abs(offset) > TIME_MAX_OFFSET_SEC) {
-          syncedTime_ = setCurrentDate(ntpNow_);
-        }
-        else {
-          syncedTime_ = true;
-        }
-      }
+    if (WiFi.status() == WL_CONNECTED) startSntp(); // only does something the first time
+
+    DateTime ref;
+    const char* source = "NTP";
+    if (!getNtpTime(ref)) {
+      source = "GPS";
+      if (!getGpsTimeWithOffset(ref)) return;
     }
+    if (!inValidRange(ref)) return;
 
-    // If NTP fails, try GPS
-    // DateTime gpsNow;
-    updateCacheFromRtc();
-    if (!syncedTime_ && getGpsTimeWithOffset(gpsNow_)) {
-      // DateTime rtcNow_ = rtc_.now();
-      if(gpsNow_ < defaultDate_ || gpsNow_ > maxDate_) return;
-      rtcNow_ = rtc_.now();
-      int32_t offset = gpsNow_.unixtime() - rtcNow_.unixtime();
-      if (abs(offset) > TIME_MAX_OFFSET_SEC) {
-        syncedTime_ = setCurrentDate(gpsNow_);
-      } else {
-        syncedTime_ = true;
-      }
+    rtcNow_ = rtc_.now();
+    int32_t offset = (int32_t)(ref.unixtime() - rtcNow_.unixtime());
+    if (abs(offset) > TIME_MAX_OFFSET_SEC) {
+      if (!setCurrentDate(ref)) return;
+      Serial.printf("[TIME] RTC corrected by %ld s (%s)\n", (long)offset, source);
     }
+    syncedTime_ = true;
+    lastSyncMs_ = now;
   }
 
 private:
+  bool inValidRange(const DateTime& t) const {
+    return t > defaultDate_ && t < maxDate_;
+  }
+
+  // SNTP keeps the system clock updated in the background after configTime(); the callback
+  // records when that last happened, so an old system clock is never used as a reference.
+  static void sntpCallback(struct timeval* tv) {
+    sntpSeen_ = true;
+    lastSntpMs_ = millis();
+  }
+
+  void startSntp() {
+    if (sntpStarted_) return;
+    sntp_set_time_sync_notification_cb(sntpCallback);
+    configTime(gmtOffsetSec_, daylightOffsetSec_, ntpServer_);
+    sntpStarted_ = true;
+  }
+
+  // System clock (local time, set by SNTP) as DateTime. False if SNTP never answered or
+  // its last answer is older than TIME_NTP_FRESH_MS. Never blocks.
+  bool getNtpTime(DateTime& out) const {
+    if (!sntpSeen_ || millis() - lastSntpMs_ > TIME_NTP_FRESH_MS) return false;
+    time_t nowSec = time(nullptr);
+    struct tm t;
+    localtime_r(&nowSec, &t);
+    if (t.tm_year + 1900 < 2020) return false;
+    out = DateTime(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+    return true;
+  }
+
   bool setCurrentDate(const DateTime& newTime) {
-    DateTime defaultDate(defaultTm_.tm_year + 1900,
-                         defaultTm_.tm_mon + 1,
-                         defaultTm_.tm_mday,
-                         defaultTm_.tm_hour,
-                         defaultTm_.tm_min,
-                         defaultTm_.tm_sec);
-    if (newTime > defaultDate) {
+    if (newTime > defaultDate_) {
       rtc_.adjust(newTime);
       updateCacheFromRtc();
       return true;
@@ -187,13 +199,17 @@ private:
     snprintf(timestamp_, sizeof(timestamp_), "%02u:%02u:%02u", timeHour_, timeMin_, timeSec_);
   }
 
+  // GPS time (UTC) + local offset + the time it has been waiting since it was received.
   bool getGpsTimeWithOffset(DateTime& out) {
     if (!gpsService_ || !gpsService_->hasFix()) {
       return false;
     }
-    
+
+    uint16_t year = gpsService_->getDateYear();
+    if (year < 2020 || year > 2099) return false; // module default / week-rollover dates
+
     out = DateTime(
-      gpsService_->getDateYear(),
+      year,
       gpsService_->getDateMonth(),
       gpsService_->getDateDay(),
       gpsService_->getTimeHour(),
@@ -201,7 +217,7 @@ private:
       gpsService_->getTimeSec()
     );
 
-    out = out + TimeSpan(gmtOffsetSec_);
+    out = out + TimeSpan(gmtOffsetSec_ + (int32_t)(gpsService_->getTimeAgeMs() / 1000));
     return true;
   }
 
@@ -223,6 +239,14 @@ private:
   DateTime rtcNow_;
 
   bool syncedTime_ = false;
+  bool holdCorrection_ = false;
+  bool attempted_ = false;
+  bool sntpStarted_ = false;
+  uint32_t lastSyncMs_ = 0;
+  uint32_t lastAttemptMs_ = 0;
+
+  inline static volatile bool sntpSeen_ = false;
+  inline static volatile uint32_t lastSntpMs_ = 0;
   uint8_t dateDay_ = 0;
   uint8_t dateMonth_ = 0;
   uint16_t dateYear_ = 0;
@@ -233,4 +257,4 @@ private:
   char timestamp_[10];
 };
 
-#endif
+#endif
