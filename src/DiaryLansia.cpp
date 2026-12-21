@@ -588,6 +588,15 @@ void setup()
   Serial.println("Starting... \n");
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
 
+  // Screen first, so it is not blank while WiFi/NTP are still blocking.
+  // begin() only stores the service pointers, it does not read them yet.
+  displayService.setSupportingService(&wifiService, &timeService, &batteryService, &medService);
+  displayService.setDisplaySize(LCD_WIDTH_PX, LCD_HEIGHT_PX, 2);
+  displayService.setInterval(5000);
+  displayService.begin();
+  displayService.setBaseLayout();
+  displayService.setBootStatus("Starting...");
+
   Serial.printf("Device hostname: %s \n", DEVICE_HOSTNAME);
   Serial.printf("Default SSID   : %s \n", DEFAULT_WIFI_SSID);
   Serial.printf("Default PASS   : %s \n\n", DEFAULT_WIFI_PASS);
@@ -603,6 +612,7 @@ void setup()
   wifiService.onReconnect(onWifiReconnected);
   wifiService.onDisconnect(onWifiDisconnected);
   wifiService.setInterval(1000);
+  displayService.setBootStatus("Connecting WiFi");
   wifiService.begin();
 
   gpsService.setInterval(10);
@@ -610,6 +620,7 @@ void setup()
 
   timeService.setDefaultDate(2025, 8, 17, 7, 15, 45);
   timeService.setInterval(100);
+  displayService.setBootStatus("Syncing time");
   timeService.begin();
 
   batteryService.setVoltageDividerRatio(2);
@@ -620,11 +631,12 @@ void setup()
   medService.setInterval(1000);
   medService.begin();
 
-  displayService.setSupportingService(&wifiService, &timeService, &batteryService, &medService);
-  displayService.setDisplaySize(LCD_WIDTH_PX, LCD_HEIGHT_PX, 2);
-  displayService.setInterval(5000);
-  displayService.begin();
-  displayService.setBaseLayout();
+  // Take one battery reading now (otherwise 0% until 1 s later), then draw clock,
+  // battery, WiFi and medicine text. This also replaces the boot status text.
+  batteryService.setInterval(0);
+  batteryService.update();
+  batteryService.setInterval(1000);
+  displayService.forceUpdate();
 
   // The first medicine sync now happens in loop() (see onWifiConnected), so a slow or broken
   // network no longer blocks the screen and alarms (stored alarms in EEPROM keep working).

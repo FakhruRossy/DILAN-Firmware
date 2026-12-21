@@ -179,6 +179,18 @@ public:
         tftDisplay_ -> fillRect(39, 126, 166, 28, 0x0821);
     }
 
+    // Short boot progress text (max 18 chars) in the medicine name area.
+    // The first normal update replaces it.
+    void setBootStatus(const char* status) {
+        setMedicineName(status);
+    }
+
+    // Draws all dynamic parts now instead of waiting for the next interval.
+    void forceUpdate() {
+        lastUpdate = millis();
+        onUpdate();
+    }
+
     void setMedicineDesc(float medDosage, const char* medUnit) {
         int16_t x1, y1;
         uint16_t w1, h1;
