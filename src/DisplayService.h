@@ -17,6 +17,10 @@
 
 #include "DisplayAssets.h"
 
+// Periodic refresh so a screen disturbed by a glitch recovers by itself
+#define DISPLAY_REDRAW_INTERVAL_MS 600000UL   // full redraw: 10 minutes
+#define DISPLAY_REINIT_INTERVAL_MS 3600000UL  // controller re-init: 60 minutes
+
 class DisplayService : public TaskService {
 public:
     DisplayService(SPIClass* spiInstance, Adafruit_ST7789* tftDisplay, int8_t sckPin, int8_t misoPin, int8_t mosiPin, int8_t csPin)
@@ -39,10 +43,17 @@ public:
         spiInstance_ -> begin(sckPin_, misoPin_, mosiPin_, csPin_);
         tftDisplay_  -> init(displayWidth_, displayHeight_);
         tftDisplay_  -> setRotation(displayRotation_);
+        lastInitMs_ = millis();
     }
 
     void setBaseLayout() {
         tftDisplay_ -> fillScreen(0x0821);                     // Background layer
+
+        // The screen is blank now: forget what was drawn so everything is drawn again
+        lastBatteryLevel_ = 255;
+        lastHour_ = 255;
+        lastMinute_ = 255;
+        lastRedrawMs_ = millis();
 
         tftDisplay_ -> drawCircle(16, 24, 8, ST77XX_WHITE);    // WiFi indicator border
         tftDisplay_ -> drawCircle(16, 24, 7, ST77XX_WHITE);    // WiFi indicator border
@@ -71,7 +82,6 @@ public:
     }
 
     void setBatteryIndicator(uint8_t percentage) {
-        static uint8_t lastBatteryLevel_ = 255;
         uint8_t newLevel = 0;
 
         if (percentage >= 95)      newLevel = 5;
@@ -104,8 +114,6 @@ public:
     }
 
     void setTimeDisplay(uint8_t hourDisplay, uint8_t minuteDisplay) {
-        static uint8_t lastHour   = 255;
-        static uint8_t lastMinute = 255;
         char buffer[3];
 
         if (hourDisplay >= 24)   hourDisplay   = 0;
@@ -117,21 +125,21 @@ public:
 
         bool needRedraw = false;
 
-        if (hourDisplay != lastHour) {
+        if (hourDisplay != lastHour_) {
             tftDisplay_->fillRect(60, 68, 52, 37, 0x0821);
             sprintf(buffer, "%02u", hourDisplay);
             tftDisplay_->setCursor(59, 102);
             tftDisplay_->print(buffer);
-            lastHour = hourDisplay;
+            lastHour_ = hourDisplay;
             needRedraw = true;
         }
 
-        if (minuteDisplay != lastMinute) {
+        if (minuteDisplay != lastMinute_) {
             tftDisplay_->fillRect(133, 68, 52, 37, 0x0821);
             sprintf(buffer, "%02u", minuteDisplay);
             tftDisplay_->setCursor(132, 102);
             tftDisplay_->print(buffer);
-            lastMinute = minuteDisplay;
+            lastMinute_ = minuteDisplay;
             needRedraw = true;
         }
 
@@ -274,14 +282,7 @@ protected:
     }
 
     void onUpdate() override {
-        static uint8_t countReinitialize = 0;
-        if(countReinitialize > 60) {
-            countReinitialize = 0;
-            initiateDisplay();
-            setBaseLayout();
-            clearMedicineName();
-            clearMedicineDesc();
-        }
+        refreshScreenIfIdle();
 
         setWifiIndicator();
         setBatteryIndicator();
@@ -290,6 +291,25 @@ protected:
     }
 
 private:
+    // Never while an alarm or notification is on the screen.
+    void refreshScreenIfIdle() {
+        bool busy = !noNotificationActive || (medInstance_ && medInstance_->hasDueMedicines());
+        if (busy) return;
+
+        if (millis() - lastInitMs_ >= DISPLAY_REINIT_INTERVAL_MS) {
+            initiateDisplay();
+            setBaseLayout();
+        } else if (millis() - lastRedrawMs_ >= DISPLAY_REDRAW_INTERVAL_MS) {
+            setBaseLayout();
+        }
+    }
+
+    uint8_t lastBatteryLevel_ = 255;
+    uint8_t lastHour_ = 255;
+    uint8_t lastMinute_ = 255;
+    uint32_t lastInitMs_ = 0;
+    uint32_t lastRedrawMs_ = 0;
+
     SPIClass* spiInstance_ = nullptr ;
     Adafruit_ST7789* tftDisplay_ = nullptr;
 
@@ -311,4 +331,4 @@ private:
     uint8_t displayRotation_;
 };
 
-#endif
+#endif
