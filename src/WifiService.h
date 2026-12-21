@@ -70,6 +70,13 @@ public:
   const char* getUserPassword() const { return userPassword_; }
 
   bool isConnected() const { return WiFi.isConnected(); }
+
+  // Drops the current link; the normal reconnect logic in onUpdate() then builds a fresh one
+  // (new DHCP lease and DNS). If it cannot reconnect in time the existing restart rule applies.
+  void forceReconnect() {
+    WiFi.disconnect();
+    reconnectStartTime_ = 0;
+  }
   String getWifiSsid() const { return WiFi.SSID(); }
   int8_t getWifiRssi() const { return WiFi.RSSI(); }
   String getIpAddress() const { return WiFi.localIP().toString(); }
@@ -201,4 +208,4 @@ private:
   }
 };
 
-#endif // WIFISERVICE_H
+#endif // WIFISERVICE_H

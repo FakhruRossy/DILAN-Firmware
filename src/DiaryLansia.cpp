@@ -64,6 +64,13 @@
 #define MIN_INTERVAL_SYNC_CLIENT_UPDATE 29
 #define MIN_INTERVAL_SYNC_MEDICINE_UPDATE 59
 
+// First medicine sync after boot is done from loop() (not in setup) and retried at this pace until it works
+#define INITIAL_MED_SYNC_RETRY_MS 20000UL
+// Network self-healing (counted in failed requests in a row, see SupabaseService::getConnFailStreak)
+#define NETWORK_FAIL_DIAG_STREAK 4
+#define NETWORK_FAIL_RECOVER_STREAK 6
+#define NETWORK_RECOVER_MIN_INTERVAL_MS 300000UL
+
 /* =================== [ Wifi Service ] ==================== */
 #define DEVICE_HOSTNAME "DiaryLansia"
 #define DEFAULT_WIFI_SSID "DilanWiFi"
@@ -440,12 +447,55 @@ void wifiCredentialUpdate()
 
 /* ================ [ WiFi Callback Function ] ============= */
 
+// Logs network details after repeated connection failures and, if they continue,
+// reconnects WiFi (fresh DHCP/DNS). At most once every NETWORK_RECOVER_MIN_INTERVAL_MS.
+static void checkNetworkHealth()
+{
+  static bool diagLogged = false;
+  static bool recoveredBefore = false;
+  static uint32_t lastRecoverMs = 0;
+
+  uint8_t streak = supabaseService.getConnFailStreak();
+  if (streak == 0)
+    diagLogged = false;
+
+  if (streak >= NETWORK_FAIL_DIAG_STREAK && !diagLogged)
+  {
+    diagLogged = true;
+    supabaseService.logNetworkDiagnostics();
+  }
+
+  if (streak >= NETWORK_FAIL_RECOVER_STREAK &&
+      (!recoveredBefore || millis() - lastRecoverMs >= NETWORK_RECOVER_MIN_INTERVAL_MS))
+  {
+    recoveredBefore = true;
+    lastRecoverMs = millis();
+    Serial.println("[NETWORK] Repeated connection failures, reconnecting WiFi...");
+    supabaseService.resetConnFailStreak();
+    wifiService.forceReconnect();
+  }
+}
+
 void onWifiConnected()
 {
   Serial.println("WiFi Connected!");
 
   if (!alarmBuzzerActive && !wearBuzzerActive && firstLoopPassed)
   {
+    // First medicine sync after boot. Done here instead of setup() so a slow network
+    // can never keep the screen and alarms waiting; retried every INITIAL_MED_SYNC_RETRY_MS.
+    static bool initialMedSyncDone = false;
+    static bool initialMedSyncTried = false;
+    static uint32_t lastInitialMedSyncTry = 0;
+    if (!initialMedSyncDone &&
+        (!initialMedSyncTried || millis() - lastInitialMedSyncTry >= INITIAL_MED_SYNC_RETRY_MS))
+    {
+      initialMedSyncTried = true;
+      lastInitialMedSyncTry = millis();
+      if (medService.syncFromSupabase())
+        initialMedSyncDone = true;
+    }
+
     static uint8_t pushPendingIntervalCounter = 0;
     if (pushPendingIntervalCounter++ >= MIN_INTERVAL_PUSH_PENDING_UPDATE)
     {
@@ -497,6 +547,8 @@ void onWifiConnected()
       syncMedicineIntervalCounter = 0;
       medService.syncFromSupabase();
     }
+
+    checkNetworkHealth();
   }
 }
 
@@ -574,12 +626,8 @@ void setup()
   displayService.begin();
   displayService.setBaseLayout();
 
-  static uint32_t retrySync = 0;
-  while (!medService.syncFromSupabase() && retrySync++ < 6)
-  {
-    wifiService.update();
-    delay(5000);
-  }
+  // The first medicine sync now happens in loop() (see onWifiConnected), so a slow or broken
+  // network no longer blocks the screen and alarms (stored alarms in EEPROM keep working).
 }
 
 void loop()

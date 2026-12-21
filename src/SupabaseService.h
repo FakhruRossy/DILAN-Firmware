@@ -26,6 +26,33 @@ public:
     espClientId_[MAX_CLIENT_ID_LENGTH - 1] = '\0';
   }
 
+  // Number of requests in a row that failed before the server answered
+  // (HTTP code < 0: connection refused, timeout, DNS, TLS ...). 0 after any answer.
+  uint8_t getConnFailStreak() const { return connFailStreak_; }
+  void resetConnFailStreak() { connFailStreak_ = 0; }
+
+  // Prints network details; meant to be called after repeated connection failures.
+  void logNetworkDiagnostics()
+  {
+    Serial.println(F("[NETWORK] --- Diagnostics (repeated connection failures) ---"));
+    Serial.printf("[NETWORK] WiFi status=%d RSSI=%d dBm\n", (int)WiFi.status(), (int)WiFi.RSSI());
+    Serial.printf("[NETWORK] IP=%s GW=%s DNS=%s\n",
+                  WiFi.localIP().toString().c_str(),
+                  WiFi.gatewayIP().toString().c_str(),
+                  WiFi.dnsIP().toString().c_str());
+    Serial.printf("[NETWORK] Free heap=%u, largest free block=%u\n",
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+
+    char host[96];
+    if (extractHost(host, sizeof(host)))
+    {
+      IPAddress ip;
+      int ok = WiFi.hostByName(host, ip);
+      Serial.printf("[NETWORK] DNS lookup %s: %s %s\n", host, ok == 1 ? "OK" : "FAILED",
+                    ok == 1 ? ip.toString().c_str() : "");
+    }
+  }
+
   bool fetchEspClient(JsonDocument &doc)
   {
     // char url[MAX_URL_LENGTH];
@@ -304,6 +331,35 @@ protected:
   void onUpdate() override {}
 
 private:
+  uint8_t connFailStreak_ = 0;
+
+  void noteHttpResult(int httpCode)
+  {
+    if (httpCode < 0)
+    {
+      if (connFailStreak_ < 250) connFailStreak_++;
+    }
+    else
+    {
+      connFailStreak_ = 0;
+    }
+  }
+
+  // Copies the host part of supabaseUrl_ ("https://abc.supabase.co/rest/v1" -> "abc.supabase.co")
+  bool extractHost(char *out, size_t outSize) const
+  {
+    const char *p = strstr(supabaseUrl_, "://");
+    p = p ? p + 3 : supabaseUrl_;
+    size_t n = 0;
+    while (p[n] && p[n] != '/' && p[n] != ':' && n < outSize - 1)
+    {
+      out[n] = p[n];
+      n++;
+    }
+    out[n] = '\0';
+    return n > 0;
+  }
+
   char supabaseUrl_[MAX_PROJECT_URL_LENGTH];
   char espClientId_[MAX_CLIENT_ID_LENGTH];
   char supabaseKey_[MAX_API_KEY_LENGTH];
@@ -377,6 +433,7 @@ private:
     DeserializationError err;
 
     int httpCode = http.GET();
+    noteHttpResult(httpCode);
     Serial.printf("[SUPABASE SERVICE] GET Request: HTTP %d\n", httpCode);
     if (httpCode == HTTP_CODE_OK)
     {
@@ -408,6 +465,7 @@ private:
     serializeJson(doc, jsonStr);
 
     int httpCode = http.PATCH(jsonStr);
+    noteHttpResult(httpCode);
     Serial.printf("[SUPABASE SERVICE] PATCH Request: HTTP %d\n", httpCode);
     bool success = httpCode >= 200 && httpCode < 300;
 
@@ -432,6 +490,7 @@ private:
     serializeJson(doc, jsonStr);
 
     int httpCode = http.POST(jsonStr);
+    noteHttpResult(httpCode);
     Serial.printf("[SUPABASE SERVICE] POST Request: HTTP %d\n", httpCode);
     bool success = httpCode >= 200 && httpCode < 300;
 
